@@ -52,6 +52,11 @@ impl Node {
         self.1.contains_key(&self.0)
     }
 
+    /// Direct child keys of this node.
+    pub(crate) fn children_keys(&self) -> BTreeSet<String> {
+        self.1.keys().cloned().collect()
+    }
+
     pub(crate) fn flatten(&self, prefix: &str) -> BTreeSet<String> {
         let mut m = BTreeSet::new();
 
