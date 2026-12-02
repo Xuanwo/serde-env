@@ -37,16 +37,19 @@ fn main() {
 
 ### Externally tagged enums
 
-Externally tagged (`#[serde(untagged)]` and default) enums keep the released
-behavior: a node with an empty value and child keys deserializes as its empty
-string value, so untagged enums keep matching their leading `Text(String)`
-variant.
+Enums without `#[serde(tag = "...")]` — externally tagged (the default) and
+untagged — keep the released behavior: a node with an empty value and child
+keys (a structural node) deserializes as its empty string value, so an
+untagged enum keeps matching its leading `Text(String)` variant.
 
 ### Internally tagged enums (`#[serde(tag = "...")]`)
 
-Internally tagged enums buffer their whole value before the variant is known,
-so a structural node (the env root or a nested group) must deserialize as a
-map. Use the opt-in nested entry points for that:
+serde's derive for internally tagged enums buffers the whole value into an
+untyped `Content` before the variant is known
+([serde-rs/serde#2187](https://github.com/serde-rs/serde/issues/2187)), so
+structural nodes must deserialize as maps. Use the opt-in nested entry
+points (`from_env_nested`, `from_iter_nested`, and the `_with_prefix`
+variants) for that:
 
 ```rust
 use serde::Deserialize;
@@ -77,18 +80,34 @@ Supported:
   serde adapters, e.g. `serde_with::DisplayFromStr` or
   `serde_with::StringWithSeparator<serde_with::formats::CommaSeparator, u16>`.
 
-Limitations (root cause: [serde-rs/serde#2187](https://github.com/serde-rs/serde/issues/2187),
-serde buffers values into an untyped `Content` before the variant is known):
+Scope of the direct-children guarantee:
 
-- a payload field without an adapter only ever sees the env value as a
+- The nested mode presents structural nodes as maps of their **direct
+  children** only where serde buffers through `deserialize_any`: the tag,
+  the variant fields and nested payloads of an internally tagged enum.
+- Fields typed as explicit maps (`HashMap`/`BTreeMap`) keep the released
+  flattened path keys: with `APP_GROUP_NAME=leaf`, an explicit map sees
+  `app`, `app_group` and `app_group_name` (the leaf repeats at its
+  ancestors). Internally tagged enums cannot be used as the value type of
+  such an explicit map; wrap them in a struct or implement `Deserialize`
+  manually.
+
+Limitations:
+
+- without an adapter, a payload field only ever sees the env value as a
   string, so plain `bool`, numeric and sequence fields fail with
   `invalid type: string`;
-- payload fields are single-segment env keys (`KIND` + `FIELD`); a
-  multi-segment path like `FIELD_A_B` needs a typed nested payload instead of
-  a flattened `field_a_b` field;
-- env keys are lower-cased, and fields/renames must match exactly;
-  camelCase renames never match (this is also the released behavior for
-  plain structs);
+- the tag, variant payload fields, `#[serde(rename)]` and `#[serde(alias)]`
+  names must be **single-segment env keys** at the enum's node. An
+  underscore splits the env key into tree segments, so
+  `#[serde(tag = "job_kind")]` does not match the env var `JOB_KIND` (error:
+  missing field `job_kind`); use a single-segment name like `kind` instead.
+  The same applies to payload fields (`command_name` needs a typed nested
+  payload) and to renames/aliases (`#[serde(alias = "text")]` matches the
+  sibling env key `TEXT`);
+- env keys are lower-cased, and fields/renames/aliases must match exactly;
+  camelCase names never match (this is also the released behavior for plain
+  structs);
 - users who need full control can implement `Deserialize` for the enum
   manually: `deserialize_map` yields the concrete field types.
 

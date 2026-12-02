@@ -149,7 +149,18 @@ where
 /// env root, or a nested group of env vars) deserializes as a map of its
 /// direct children instead of the empty string. This is required for
 /// internally tagged enums (`#[serde(tag = "...")]`), whose derive buffers
-/// the whole value before the variant is known.
+/// the whole value before the variant is known (serde-rs/serde#2187).
+///
+/// The direct-children rule applies only where serde buffers through
+/// `deserialize_any` — the tag, variant fields and nested payloads of an
+/// internally tagged enum. Fields typed as explicit maps
+/// (`HashMap`/`BTreeMap`) keep the released flattened path keys, and
+/// internally tagged enums cannot be their value type.
+///
+/// At the enum's node, the tag, payload fields, renames and aliases must be
+/// single-segment env keys: `#[serde(tag = "kind")]` matches `KIND`, but
+/// `#[serde(tag = "job_kind")]` does not match `JOB_KIND` (underscores
+/// split env keys into tree segments).
 ///
 /// # Examples
 ///
@@ -228,6 +239,11 @@ where
 /// the caller can not be probed. The nested-mode entry points
 /// ([`from_env_nested`] and friends) therefore opt in per call site; the
 /// default entry points keep the released behavior exactly.
+///
+/// The direct-children rule applies only to `deserialize_any`, i.e. serde's
+/// buffering of internally tagged enum values. `deserialize_map` (explicit
+/// `HashMap`/`BTreeMap` fields) keeps the released flattened path keys in
+/// both modes.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StructuralNode {
     String,
@@ -464,6 +480,9 @@ impl<'de> de::Deserializer<'de> for Deserializer {
     where
         V: Visitor<'de>,
     {
+        // Keys keep the released flattened paths (every `_`-joined ancestor
+        // shows up as a map entry); the direct-children rule of the nested
+        // mode applies only to deserialize_any buffering.
         let keys = self.node.flatten("");
         vis.visit_map(MapAccessor::new(keys, self.node, self.structural))
     }
@@ -1328,6 +1347,107 @@ mod tests {
     fn test_nested_mode_one_input_key_one_value() {
         let tree: UntaggedTree = from_iter_nested([("APP_GROUP_NAME", "leaf")]).unwrap();
         assert_eq!(count_leaf("", &tree), 1, "{tree:?}");
+    }
+
+    #[derive(Deserialize, PartialEq, Debug)]
+    #[serde(tag = "kind")]
+    enum Job {
+        #[serde(alias = "Other")]
+        Shell {
+            #[serde(alias = "text")]
+            command: String,
+        },
+    }
+
+    // Aliases are single-segment sibling env keys; duplicate input keys for
+    // the same canonical field report a duplicate-field error, and later
+    // non-empty values win for case variants of one key.
+    #[test]
+    fn test_nested_mode_aliases() {
+        let job: Job = from_iter_nested_with_prefix(
+            [
+                ("APP_KIND", "Other"),
+                ("OTHER_COMMAND", "excluded"),
+                ("app_COMMAND", "excluded"),
+                ("APP_TEXT", "old"),
+                ("APP_text", "00123"),
+                ("APP_TEXT", ""),
+            ],
+            "APP",
+        )
+        .unwrap();
+        assert_eq!(
+            job,
+            Job::Shell {
+                command: "00123".into()
+            }
+        );
+
+        let err: Error = from_iter_nested::<_, _, Job>([
+            ("KIND", "Shell"),
+            ("COMMAND", "first"),
+            ("TEXT", "second"),
+        ])
+        .unwrap_err();
+        assert_eq!(err.to_string(), "duplicate field `command`");
+    }
+
+    #[derive(Deserialize, PartialEq, Debug)]
+    #[serde(tag = "job_kind")]
+    enum UnderscoreTag {
+        Shell,
+    }
+
+    #[derive(Deserialize, PartialEq, Debug)]
+    #[serde(tag = "kind")]
+    enum UnderscorePayload {
+        Shell { command_name: String },
+    }
+
+    // Underscores split env keys into tree segments, so the tag and payload
+    // field names at the enum's node must be single-segment.
+    #[test]
+    fn test_nested_mode_key_segments() {
+        let err: Error =
+            from_iter_nested::<_, _, UnderscoreTag>([("JOB_KIND", "Shell")]).unwrap_err();
+        assert!(err.to_string().contains("missing field `job_kind`"));
+
+        let err: Error = from_iter_nested::<_, _, UnderscorePayload>([
+            ("KIND", "Shell"),
+            ("COMMAND_NAME", "echo"),
+        ])
+        .unwrap_err();
+        assert!(err.to_string().contains("missing field `command_name`"));
+    }
+
+    #[derive(Deserialize, PartialEq, Debug)]
+    struct JobBuild {
+        jobs: std::collections::BTreeMap<String, Job>,
+    }
+
+    // Explicit map fields keep the released flattened path keys in both
+    // modes: the same input leaf shows up at every `_`-joined ancestor.
+    #[test]
+    fn test_explicit_map_keeps_flattened_paths() {
+        let map: std::collections::BTreeMap<String, UntaggedTree> =
+            from_iter_nested([("APP_GROUP_NAME", "leaf")]).unwrap();
+        assert_eq!(map.len(), 3);
+        assert!(map.contains_key("app"));
+        assert!(map.contains_key("app_group"));
+        assert!(map.contains_key("app_group_name"));
+    }
+
+    // Internally tagged enums cannot be values of an explicit map: the
+    // flattened synthetic keys reach `deserialize_any` with leaf strings
+    // instead of the tag+fields map.
+    #[test]
+    fn test_explicit_map_of_tagged_enums_unsupported() {
+        let err: Error = from_iter_nested::<_, _, JobBuild>([
+            ("JOBS_BUILD_KIND", "Shell"),
+            ("JOBS_BUILD_COMMAND", "echo"),
+        ])
+        .unwrap_err();
+        assert!(err.to_string().contains("invalid type: string"));
     }
 
     #[derive(Deserialize, PartialEq, Debug, Eq)]
