@@ -154,13 +154,18 @@ where
 /// The direct-children rule applies only where serde buffers through
 /// `deserialize_any` — the tag, variant fields and nested payloads of an
 /// internally tagged enum. Fields typed as explicit maps
-/// (`HashMap`/`BTreeMap`) keep the released flattened path keys, and
-/// internally tagged enums cannot be their value type.
+/// (`HashMap`/`BTreeMap`) keep the released flattened path keys, so a map of
+/// internally tagged enums fails there (wrapping the enum in a plain struct
+/// does not help); a map nested inside an already-buffered internally
+/// tagged payload works, because only its direct children reach it.
 ///
-/// At the enum's node, the tag, payload fields, renames and aliases must be
-/// single-segment env keys: `#[serde(tag = "kind")]` matches `KIND`, but
-/// `#[serde(tag = "job_kind")]` does not match `JOB_KIND` (underscores
-/// split env keys into tree segments).
+/// Key matching is exact on lower-cased, underscore-split env keys: the tag
+/// attribute, payload fields, renames and aliases must be single-segment
+/// (`#[serde(tag = "kind")]` matches `KIND`, `#[serde(tag = "job_kind")]`
+/// does not match `JOB_KIND`). Variant names and renames/aliases match the
+/// tag's env value exactly instead: values are not split at underscores, so
+/// `KIND=Run_Shell` matches `#[serde(rename = "Run_Shell")]`, and matching
+/// is case-sensitive.
 ///
 /// # Examples
 ///
