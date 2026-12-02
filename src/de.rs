@@ -31,7 +31,7 @@ pub fn from_env<T>() -> Result<T, Error>
 where
     T: de::DeserializeOwned,
 {
-    T::deserialize(Deserializer(Node::from_env()))
+    T::deserialize(Deserializer::new(Node::from_env()))
 }
 /// Deserialize into struct via env with a prefix.
 ///
@@ -66,7 +66,7 @@ pub fn from_env_with_prefix<T>(prefix: &str) -> Result<T, Error>
 where
     T: de::DeserializeOwned,
 {
-    T::deserialize(Deserializer(Node::from_env_with_prefix(prefix)))
+    T::deserialize(Deserializer::new(Node::from_env_with_prefix(prefix)))
 }
 
 /// Deserialize into struct via an iterable of `(AsRef<str>, AsRef<str>)`
@@ -103,7 +103,7 @@ where
     S: AsRef<str>,
     T: de::DeserializeOwned,
 {
-    T::deserialize(Deserializer(Node::from_iter(iter)))
+    T::deserialize(Deserializer::new(Node::from_iter(iter)))
 }
 
 /// Deserialize into struct via an iterable of `(AsRef<str>, AsRef<str>)`
@@ -140,10 +140,141 @@ where
     S: AsRef<str>,
     T: de::DeserializeOwned,
 {
-    T::deserialize(Deserializer(Node::from_iter_with_prefix(iter, prefix)))
+    T::deserialize(Deserializer::new(Node::from_iter_with_prefix(iter, prefix)))
 }
 
-struct Deserializer(Node);
+/// Deserialize into struct via env, presenting structural nodes as maps.
+///
+/// Same as [`from_env`], but a node with an empty value and child keys (the
+/// env root, or a nested group of env vars) deserializes as a map of its
+/// direct children instead of the empty string. This is required for
+/// internally tagged enums (`#[serde(tag = "...")]`), whose derive buffers
+/// the whole value before the variant is known (serde-rs/serde#2187).
+///
+/// The direct-children rule applies only where serde buffers through
+/// `deserialize_any` — the tag, variant fields and nested payloads of an
+/// internally tagged enum. Fields typed as explicit maps
+/// (`HashMap`/`BTreeMap`) keep the released flattened path keys, so a map of
+/// internally tagged enums fails there (wrapping the enum in a plain struct
+/// does not help); a map nested inside an already-buffered internally
+/// tagged payload works, because only its direct children reach it.
+///
+/// Key matching is exact on lower-cased, underscore-split env keys: the tag
+/// attribute, payload fields, renames and aliases must be single-segment
+/// (`#[serde(tag = "kind")]` matches `KIND`, `#[serde(tag = "job_kind")]`
+/// does not match `JOB_KIND`). Variant names and renames/aliases match the
+/// tag's env value exactly instead: values are not split at underscores, so
+/// `KIND=Run_Shell` matches `#[serde(rename = "Run_Shell")]`, and matching
+/// is case-sensitive.
+///
+/// # Examples
+///
+/// ```
+/// use serde::Deserialize;
+/// use serde_env::from_env_nested;
+///
+/// #[derive(Debug, PartialEq, Deserialize)]
+/// #[serde(tag = "kind")]
+/// enum Command {
+///     Echo { text: String },
+/// }
+///
+/// temp_env::with_vars(
+///     [("KIND", Some("Echo")), ("TEXT", Some("hello"))],
+///     || {
+///         let cmd: Command = from_env_nested().expect("deserialize from env");
+///         assert_eq!(cmd, Command::Echo { text: "hello".to_string() });
+///     },
+/// );
+/// ```
+pub fn from_env_nested<T>() -> Result<T, Error>
+where
+    T: de::DeserializeOwned,
+{
+    T::deserialize(Deserializer::nested(Node::from_env()))
+}
+
+/// Deserialize into struct via env with a prefix, presenting structural
+/// nodes as maps. See [`from_env_nested`].
+pub fn from_env_nested_with_prefix<T>(prefix: &str) -> Result<T, Error>
+where
+    T: de::DeserializeOwned,
+{
+    T::deserialize(Deserializer::nested(Node::from_env_with_prefix(prefix)))
+}
+
+/// Deserialize into struct via an iterable of `(AsRef<str>, AsRef<str>)`
+/// representing keys and values, presenting structural nodes as maps. See
+/// [`from_env_nested`].
+pub fn from_iter_nested<Iter, S, T>(iter: Iter) -> Result<T, Error>
+where
+    Iter: IntoIterator<Item = (S, S)>,
+    S: AsRef<str>,
+    T: de::DeserializeOwned,
+{
+    T::deserialize(Deserializer::nested(Node::from_iter(iter)))
+}
+
+/// Deserialize into struct via an iterable of `(AsRef<str>, AsRef<str>)`
+/// representing keys and values, with a prefix, presenting structural nodes
+/// as maps. See [`from_env_nested`].
+pub fn from_iter_nested_with_prefix<Iter, S, T>(iter: Iter, prefix: &str) -> Result<T, Error>
+where
+    Iter: IntoIterator<Item = (S, S)>,
+    S: AsRef<str>,
+    T: de::DeserializeOwned,
+{
+    T::deserialize(Deserializer::nested(Node::from_iter_with_prefix(
+        iter, prefix,
+    )))
+}
+
+/// How a node with an empty value but child keys (a structural node) is
+/// presented by [`Deserializer`].
+///
+/// The released behavior (`String`) presents structural nodes as their empty
+/// string value: untagged enums observe `Text("")` today, and this must not
+/// change silently. Internally tagged enums (`#[serde(tag = "...")]`) need
+/// such nodes as maps of their direct children, because serde buffers the
+/// whole value into an untyped `Content` before the variant is known
+/// (serde-rs/serde#2187). No shared `deserialize_any` implementation can
+/// satisfy both contracts at once: the buffering visitor serde uses for the
+/// fields of an internally tagged enum is the same `ContentVisitor` that
+/// untagged enums use, and serde's `Visitor` methods consume the visitor, so
+/// the caller can not be probed. The nested-mode entry points
+/// ([`from_env_nested`] and friends) therefore opt in per call site; the
+/// default entry points keep the released behavior exactly.
+///
+/// The direct-children rule applies only to `deserialize_any`, i.e. serde's
+/// buffering of internally tagged enum values. `deserialize_map` (explicit
+/// `HashMap`/`BTreeMap` fields) keeps the released flattened path keys in
+/// both modes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StructuralNode {
+    String,
+    Map,
+}
+
+struct Deserializer {
+    node: Node,
+    structural: StructuralNode,
+}
+
+impl Deserializer {
+    fn new(node: Node) -> Self {
+        Self {
+            node,
+            structural: StructuralNode::String,
+        }
+    }
+
+    fn nested(node: Node) -> Self {
+        Self {
+            node,
+            structural: StructuralNode::Map,
+        }
+    }
+}
 
 impl<'de> de::Deserializer<'de> for Deserializer {
     type Error = Error;
@@ -152,56 +283,77 @@ impl<'de> de::Deserializer<'de> for Deserializer {
     where
         V: Visitor<'de>,
     {
-        vis.visit_str(self.0.value())
+        let v = self.node.value();
+        // A structural node has an empty value and child keys: the env root,
+        // or a nested group of env vars.
+        if v.is_empty() && !self.node.is_empty() {
+            if self.structural == StructuralNode::Map {
+                // Nested mode, requested via the `*_nested` entry points so
+                // the released string behavior stays the default. Only the
+                // direct children belong to this level; deeper paths live in
+                // the buffered value of each child, which keeps
+                // `deny_unknown_fields` happy and avoids duplicating leaves
+                // at every ancestor.
+                vis.visit_map(MapAccessor::new(
+                    self.node.children_keys(),
+                    self.node,
+                    StructuralNode::Map,
+                ))
+            } else {
+                vis.visit_str(v)
+            }
+        } else {
+            vis.visit_str(v)
+        }
     }
 
     fn deserialize_bool<V>(self, vis: V) -> Result<V::Value, Self::Error>
     where
         V: Visitor<'de>,
     {
-        vis.visit_bool(self.0.value().parse().map_err(Error::new)?)
+        vis.visit_bool(self.node.value().parse().map_err(Error::new)?)
     }
 
     fn deserialize_i8<V>(self, vis: V) -> Result<V::Value, Self::Error>
     where
         V: Visitor<'de>,
     {
-        vis.visit_i8(self.0.value().parse().map_err(Error::new)?)
+        vis.visit_i8(self.node.value().parse().map_err(Error::new)?)
     }
 
     fn deserialize_i16<V>(self, vis: V) -> Result<V::Value, Self::Error>
     where
         V: Visitor<'de>,
     {
-        vis.visit_i16(self.0.value().parse().map_err(Error::new)?)
+        vis.visit_i16(self.node.value().parse().map_err(Error::new)?)
     }
 
     fn deserialize_i32<V>(self, vis: V) -> Result<V::Value, Self::Error>
     where
         V: Visitor<'de>,
     {
-        vis.visit_i32(self.0.value().parse().map_err(Error::new)?)
+        vis.visit_i32(self.node.value().parse().map_err(Error::new)?)
     }
 
     fn deserialize_i64<V>(self, vis: V) -> Result<V::Value, Self::Error>
     where
         V: Visitor<'de>,
     {
-        vis.visit_i64(self.0.value().parse().map_err(Error::new)?)
+        vis.visit_i64(self.node.value().parse().map_err(Error::new)?)
     }
 
     fn deserialize_u8<V>(self, vis: V) -> Result<V::Value, Self::Error>
     where
         V: Visitor<'de>,
     {
-        vis.visit_u8(self.0.value().parse().map_err(Error::new)?)
+        vis.visit_u8(self.node.value().parse().map_err(Error::new)?)
     }
 
     fn deserialize_u16<V>(self, vis: V) -> Result<V::Value, Self::Error>
     where
         V: Visitor<'de>,
     {
-        vis.visit_u16(self.0.value().parse().map_err(Error::new)?)
+        vis.visit_u16(self.node.value().parse().map_err(Error::new)?)
     }
 
     forward_to_deserialize_any! {
@@ -213,73 +365,76 @@ impl<'de> de::Deserializer<'de> for Deserializer {
     where
         V: Visitor<'de>,
     {
-        vis.visit_u32(self.0.value().parse().map_err(Error::new)?)
+        vis.visit_u32(self.node.value().parse().map_err(Error::new)?)
     }
 
     fn deserialize_u64<V>(self, vis: V) -> Result<V::Value, Self::Error>
     where
         V: Visitor<'de>,
     {
-        vis.visit_u64(self.0.value().parse().map_err(Error::new)?)
+        vis.visit_u64(self.node.value().parse().map_err(Error::new)?)
     }
 
     fn deserialize_f32<V>(self, vis: V) -> Result<V::Value, Self::Error>
     where
         V: Visitor<'de>,
     {
-        vis.visit_f32(self.0.value().parse().map_err(Error::new)?)
+        vis.visit_f32(self.node.value().parse().map_err(Error::new)?)
     }
 
     fn deserialize_f64<V>(self, vis: V) -> Result<V::Value, Self::Error>
     where
         V: Visitor<'de>,
     {
-        vis.visit_f64(self.0.value().parse().map_err(Error::new)?)
+        vis.visit_f64(self.node.value().parse().map_err(Error::new)?)
     }
 
     fn deserialize_char<V>(self, vis: V) -> Result<V::Value, Self::Error>
     where
         V: Visitor<'de>,
     {
-        vis.visit_char(self.0.value().parse().map_err(Error::new)?)
+        vis.visit_char(self.node.value().parse().map_err(Error::new)?)
     }
 
     fn deserialize_str<V>(self, vis: V) -> Result<V::Value, Self::Error>
     where
         V: Visitor<'de>,
     {
-        vis.visit_str(self.0.value())
+        vis.visit_str(self.node.value())
     }
 
     fn deserialize_string<V>(self, vis: V) -> Result<V::Value, Self::Error>
     where
         V: Visitor<'de>,
     {
-        vis.visit_string(self.0.into_value())
+        vis.visit_string(self.node.into_value())
     }
 
     fn deserialize_bytes<V>(self, vis: V) -> Result<V::Value, Self::Error>
     where
         V: Visitor<'de>,
     {
-        vis.visit_bytes(self.0.value().as_bytes())
+        vis.visit_bytes(self.node.value().as_bytes())
     }
 
     fn deserialize_byte_buf<V>(self, vis: V) -> Result<V::Value, Self::Error>
     where
         V: Visitor<'de>,
     {
-        vis.visit_byte_buf(self.0.into_value().into_bytes())
+        vis.visit_byte_buf(self.node.into_value().into_bytes())
     }
 
     fn deserialize_option<V>(self, vis: V) -> Result<V::Value, Self::Error>
     where
         V: Visitor<'de>,
     {
-        if self.0.is_empty() {
+        if self.node.is_empty() {
             vis.visit_none()
         } else {
-            vis.visit_some(Deserializer(self.0))
+            vis.visit_some(Deserializer {
+                node: self.node,
+                structural: self.structural,
+            })
         }
     }
 
@@ -291,7 +446,10 @@ impl<'de> de::Deserializer<'de> for Deserializer {
     where
         V: Visitor<'de>,
     {
-        vis.visit_newtype_struct(Deserializer(self.0))
+        vis.visit_newtype_struct(Deserializer {
+            node: self.node,
+            structural: self.structural,
+        })
     }
 
     fn deserialize_seq<V>(self, vis: V) -> Result<V::Value, Self::Error>
@@ -299,7 +457,7 @@ impl<'de> de::Deserializer<'de> for Deserializer {
         V: Visitor<'de>,
     {
         let elements = self
-            .0
+            .node
             .value()
             .split(',')
             .map(|v| v.trim().to_string())
@@ -314,7 +472,7 @@ impl<'de> de::Deserializer<'de> for Deserializer {
         V: Visitor<'de>,
     {
         let elements = self
-            .0
+            .node
             .value()
             .split(',')
             .map(|v| v.trim().to_string())
@@ -327,8 +485,11 @@ impl<'de> de::Deserializer<'de> for Deserializer {
     where
         V: Visitor<'de>,
     {
-        let keys = self.0.flatten("");
-        vis.visit_map(MapAccessor::new(keys, self.0))
+        // Keys keep the released flattened paths (every `_`-joined ancestor
+        // shows up as a map entry); the direct-children rule of the nested
+        // mode applies only to deserialize_any buffering.
+        let keys = self.node.flatten("");
+        vis.visit_map(MapAccessor::new(keys, self.node, self.structural))
     }
 
     fn deserialize_struct<V>(
@@ -342,7 +503,7 @@ impl<'de> de::Deserializer<'de> for Deserializer {
     {
         let keys = fields.iter().map(|v| v.to_string()).collect();
 
-        vis.visit_map(MapAccessor::new(keys, self.0))
+        vis.visit_map(MapAccessor::new(keys, self.node, self.structural))
     }
 
     fn deserialize_identifier<V>(self, vis: V) -> Result<V::Value, Self::Error>
@@ -363,7 +524,7 @@ impl<'de> de::Deserializer<'de> for Deserializer {
     {
         let keys = variants.iter().map(|v| v.to_string()).collect();
 
-        vis.visit_enum(EnumAccessor::new(keys, self.0))
+        vis.visit_enum(EnumAccessor::new(keys, self.node, self.structural))
     }
 }
 
@@ -453,7 +614,7 @@ impl<'de> SeqAccess<'de> for SeqAccessor {
     {
         match self.elements.next() {
             None => Ok(None),
-            Some(v) => Ok(Some(seed.deserialize(Deserializer(Node::new(v)))?)),
+            Some(v) => Ok(Some(seed.deserialize(Deserializer::new(Node::new(v)))?)),
         }
     }
 }
@@ -462,14 +623,16 @@ struct MapAccessor {
     last_value: Option<Node>,
     keys: std::collections::btree_set::IntoIter<String>,
     node: Node,
+    structural: StructuralNode,
 }
 
 impl MapAccessor {
-    fn new(keys: BTreeSet<String>, node: Node) -> Self {
+    fn new(keys: BTreeSet<String>, node: Node, structural: StructuralNode) -> Self {
         Self {
             last_value: None,
             keys: keys.into_iter(),
             node,
+            structural,
         }
     }
 }
@@ -512,20 +675,25 @@ impl<'de> de::MapAccess<'de> for MapAccessor {
             .take()
             .expect("value for current entry is missing");
 
-        seed.deserialize(Deserializer(value))
+        seed.deserialize(Deserializer {
+            node: value,
+            structural: self.structural,
+        })
     }
 }
 
 struct EnumAccessor {
     keys: std::vec::IntoIter<String>,
     node: Node,
+    structural: StructuralNode,
 }
 
 impl EnumAccessor {
-    fn new(keys: Vec<String>, node: Node) -> Self {
+    fn new(keys: Vec<String>, node: Node, structural: StructuralNode) -> Self {
         Self {
             keys: keys.into_iter(),
             node,
+            structural,
         }
     }
 }
@@ -543,18 +711,19 @@ impl<'de> de::EnumAccess<'de> for EnumAccessor {
             .find(|key| self.node.value() == key)
             .ok_or_else(|| de::Error::custom("no variant found"))?;
 
-        let variant = VariantAccessor::new(self.node);
+        let variant = VariantAccessor::new(self.node, self.structural);
         Ok((seed.deserialize(key.into_deserializer())?, variant))
     }
 }
 
 struct VariantAccessor {
     node: Node,
+    structural: StructuralNode,
 }
 
 impl VariantAccessor {
-    fn new(node: Node) -> Self {
-        Self { node }
+    fn new(node: Node, structural: StructuralNode) -> Self {
+        Self { node, structural }
     }
 }
 
@@ -571,7 +740,10 @@ impl<'de> de::VariantAccess<'de> for VariantAccessor {
     where
         T: DeserializeSeed<'de>,
     {
-        seed.deserialize(Deserializer(self.node))
+        seed.deserialize(Deserializer {
+            node: self.node,
+            structural: self.structural,
+        })
     }
     fn tuple_variant<V>(self, _len: usize, _visitor: V) -> Result<V::Value, Self::Error>
     where
@@ -589,7 +761,7 @@ impl<'de> de::VariantAccess<'de> for VariantAccessor {
     {
         let keys = fields.iter().map(|v| v.to_string()).collect();
 
-        visitor.visit_map(MapAccessor::new(keys, self.node))
+        visitor.visit_map(MapAccessor::new(keys, self.node, self.structural))
     }
 }
 
@@ -717,9 +889,7 @@ mod tests {
         log_level: String,
     }
 
-    // We are not support alias now.
     #[test]
-    #[ignore]
     fn test_from_env_alias() {
         temp_env::with_vars(vec![("meta_log_level", Some("DEBUG"))], || {
             let t: TestStructAlias = from_env().expect("must success");
@@ -887,12 +1057,44 @@ mod tests {
             )
         });
 
+        // Numeric-looking text must stay a string, otherwise the separator
+        // list would silently change the value or fail to deserialize.
+        temp_env::with_vars(vec![("FOO", Some("00123"))], || {
+            let t: TriggerDeserializeAny = from_env().expect("must success");
+            assert_eq!(
+                t.foo,
+                TriggerDeserializeAnyEnum::CommaSeparated(vec!["00123".to_string()])
+            )
+        });
+
         temp_env::with_vars(vec![("FOO", Some("[\"X\",\"Y\"]"))], || {
             let t: TriggerDeserializeAny = from_env().expect("must success");
             assert_eq!(
                 t.foo,
                 TriggerDeserializeAnyEnum::Json(vec!["X".to_string(), "Y".to_string()])
             )
+        });
+    }
+
+    #[derive(Deserialize, PartialEq, Debug)]
+    #[serde(untagged)]
+    enum UntaggedValue {
+        Text(String),
+        Number(u16),
+    }
+
+    #[derive(Deserialize, PartialEq, Debug)]
+    struct UntaggedStringStruct {
+        value: UntaggedValue,
+    }
+
+    // Numeric-looking strings must stay strings for untagged enums too; a
+    // leading zero would otherwise change the value silently.
+    #[test]
+    fn test_from_env_untagged_string_keeps_leading_zeros() {
+        temp_env::with_vars(vec![("VALUE", Some("00123"))], || {
+            let t: UntaggedStringStruct = from_env().expect("must success");
+            assert_eq!(t.value, UntaggedValue::Text("00123".to_string()))
         });
     }
 
@@ -909,20 +1111,17 @@ mod tests {
         Z { a: i32 },
     }
 
-    // Currently Internally / Adjacently / Untagged enum is not support by the following issues
-    // https://github.com/serde-rs/serde/issues/2187
     #[test]
-    #[ignore]
     fn test_from_env_internally_enum() {
         temp_env::with_vars(vec![("FOO_TYPE", Some("X"))], || {
-            let t: InternallyEnumStruct = from_env().expect("must success");
+            let t: InternallyEnumStruct = from_env_nested().expect("must success");
             assert_eq!(t.foo, InternallyEnum::X)
         });
 
         temp_env::with_vars(
             vec![("FOO_TYPE", Some("Y")), ("FOO_BAR", Some("xxx"))],
             || {
-                let t: InternallyEnumStruct = from_env().expect("must success");
+                let t: InternallyEnumStruct = from_env_nested().expect("must success");
                 assert_eq!(
                     t.foo,
                     InternallyEnum::Y(EnumNewtype {
@@ -931,11 +1130,329 @@ mod tests {
                 )
             },
         );
+    }
 
-        temp_env::with_vars(vec![("FOO_TYPE", Some("Z")), ("FOO_A", Some("1"))], || {
-            let t: InternallyEnumStruct = from_env().expect("must success");
-            assert_eq!(t.foo, InternallyEnum::Z { a: 1 })
-        });
+    // String payloads keep their exact text, including numeric-looking
+    // values.
+    #[test]
+    fn test_from_env_internally_enum_string_payload_keeps_text() {
+        temp_env::with_vars(
+            vec![("FOO_TYPE", Some("Y")), ("FOO_BAR", Some("00123"))],
+            || {
+                let t: InternallyEnumStruct = from_env_nested().expect("must success");
+                assert_eq!(
+                    t.foo,
+                    InternallyEnum::Y(EnumNewtype {
+                        bar: "00123".to_string()
+                    })
+                )
+            },
+        );
+    }
+
+    // Unit variants ignore unrelated env vars, even numerically-looking ones.
+    #[test]
+    fn test_from_env_internally_enum_unit_ignores_unrelated_vars() {
+        temp_env::with_vars(
+            vec![
+                ("FOO_TYPE", Some("X")),
+                (
+                    "FOO_UNRELATED",
+                    Some("340282366920938463463374607431768211455"),
+                ),
+            ],
+            || {
+                let t: InternallyEnumStruct = from_env_nested().expect("must success");
+                assert_eq!(t.foo, InternallyEnum::X)
+            },
+        );
+    }
+
+    #[derive(Deserialize, PartialEq, Debug)]
+    #[serde(tag = "kind")]
+    enum TypedInternallyEnum {
+        Boolean { value: bool },
+        Float { value: f64 },
+        Integer { value: i32 },
+        List { value: Vec<u32> },
+    }
+
+    // Serde buffers the whole value of an internally tagged enum into an
+    // untyped `Content` before the variant is known (serde-rs/serde#2187),
+    // so typed payload fields can only ever see the env value as a string.
+    // This is the same limitation untagged enums already have today; users
+    // who need typed payloads must implement `Deserialize` for the enum
+    // manually to hit `visit_map` with the concrete field types.
+    #[test]
+    fn test_from_env_internally_enum_typed_payload_limitation() {
+        let cases = [
+            (("KIND", "Boolean"), ("VALUE", "true")),
+            (("KIND", "Float"), ("VALUE", "1e100")),
+            (("KIND", "Integer"), ("VALUE", "1")),
+            (("KIND", "List"), ("VALUE", "1, 2")),
+        ];
+
+        for (kind, value) in cases {
+            let err: Error =
+                from_iter_nested::<_, _, TypedInternallyEnum>([kind, value]).unwrap_err();
+            assert!(
+                err.to_string().contains("invalid type: string"),
+                "unexpected error: {err}"
+            );
+        }
+    }
+
+    #[derive(Deserialize, PartialEq, Debug)]
+    struct NestedPayload {
+        name: String,
+    }
+
+    #[derive(Deserialize, PartialEq, Debug)]
+    #[serde(tag = "kind", deny_unknown_fields)]
+    enum StrictConfig {
+        Nested { group: NestedPayload },
+    }
+
+    // Nested payloads come from the direct children of their key, so no
+    // synthetic flattened aliases reach `deny_unknown_fields`.
+    #[test]
+    fn test_from_env_internally_enum_nested_payload() {
+        let config: StrictConfig =
+            from_iter_nested([("KIND", "Nested"), ("GROUP_NAME", "leaf")]).unwrap();
+        assert_eq!(
+            config,
+            StrictConfig::Nested {
+                group: NestedPayload {
+                    name: "leaf".into()
+                }
+            }
+        );
+    }
+
+    #[serde_with::serde_as]
+    #[derive(Deserialize, PartialEq, Debug)]
+    #[serde(tag = "kind")]
+    enum AdaptedConfig {
+        Text {
+            text: String,
+        },
+        Integer {
+            #[serde_as(as = "serde_with::DisplayFromStr")]
+            value: u16,
+        },
+        List {
+            #[serde_as(
+                as = "serde_with::StringWithSeparator<serde_with::formats::CommaSeparator, u16>"
+            )]
+            value: Vec<u16>,
+        },
+    }
+
+    // Typed payloads need field-level adapters: buffered values only ever
+    // reach the variant as strings, so `bool`/`int`/`float`/`seq` fields
+    // without an adapter fail with `invalid type: string`.
+    #[test]
+    fn test_from_env_internally_enum_field_adapters() {
+        assert_eq!(
+            from_iter_nested::<_, _, AdaptedConfig>([("KIND", "Integer"), ("VALUE", "00123")])
+                .unwrap(),
+            AdaptedConfig::Integer { value: 123 }
+        );
+        assert_eq!(
+            from_iter_nested_with_prefix::<_, _, AdaptedConfig>(
+                [("APP_KIND", "List"), ("APP_VALUE", "1,2")],
+                "APP"
+            )
+            .unwrap(),
+            AdaptedConfig::List { value: vec![1, 2] }
+        );
+        assert_eq!(
+            from_iter_nested::<_, _, AdaptedConfig>([("KIND", "Text"), ("TEXT", "00123")]).unwrap(),
+            AdaptedConfig::Text {
+                text: "00123".into()
+            }
+        );
+    }
+
+    #[derive(Deserialize, PartialEq, Debug)]
+    #[serde(tag = "kind")]
+    enum MapConfig {
+        Map {
+            values: std::collections::BTreeMap<String, String>,
+        },
+    }
+
+    // Each level of the buffered map sees only its direct children, so one
+    // input key shows up exactly once and ancestors do not replicate leaves.
+    #[test]
+    fn test_from_env_internally_enum_map_no_duplicates() {
+        let config: MapConfig =
+            from_iter_nested([("KIND", "Map"), ("VALUES_A", "1"), ("VALUES_B", "2")]).unwrap();
+        assert_eq!(
+            config,
+            MapConfig::Map {
+                values: std::collections::BTreeMap::from([
+                    ("a".to_string(), "1".to_string()),
+                    ("b".to_string(), "2".to_string()),
+                ])
+            }
+        );
+    }
+
+    #[derive(Deserialize, PartialEq, Debug)]
+    struct UntaggedChoiceStruct {
+        choice: UntaggedChoice,
+    }
+
+    #[derive(Deserialize, PartialEq, Debug)]
+    #[serde(untagged)]
+    enum UntaggedChoice {
+        Text(String),
+        Object(NestedPayload),
+    }
+
+    // The released entry points keep presenting structural nodes as the
+    // empty string: untagged enums keep their `Text("")` variant. The
+    // nested entry points present them as maps, which is the opt-in needed
+    // by internally tagged enums.
+    #[test]
+    fn test_untagged_structural_selection_opt_in() {
+        let released: UntaggedChoiceStruct = from_iter([("CHOICE_NAME", "leaf")]).unwrap();
+        assert_eq!(released.choice, UntaggedChoice::Text(String::new()));
+
+        let nested: UntaggedChoiceStruct = from_iter_nested([("CHOICE_NAME", "leaf")]).unwrap();
+        assert_eq!(
+            nested.choice,
+            UntaggedChoice::Object(NestedPayload {
+                name: "leaf".into()
+            })
+        );
+    }
+
+    #[derive(Deserialize, PartialEq, Debug)]
+    #[serde(untagged)]
+    enum UntaggedTree {
+        Text(String),
+        Map(std::collections::BTreeMap<String, UntaggedTree>),
+    }
+
+    fn count_leaf(prefix: &str, tree: &UntaggedTree) -> usize {
+        match tree {
+            UntaggedTree::Text(text) => usize::from(text == "leaf"),
+            UntaggedTree::Map(entries) => entries
+                .iter()
+                .map(|(key, value)| count_leaf(&format!("{prefix}.{key}"), value))
+                .sum(),
+        }
+    }
+
+    // One input key has exactly one logical value in nested mode: direct
+    // children only, no replicated leaves at ancestor levels.
+    #[test]
+    fn test_nested_mode_one_input_key_one_value() {
+        let tree: UntaggedTree = from_iter_nested([("APP_GROUP_NAME", "leaf")]).unwrap();
+        assert_eq!(count_leaf("", &tree), 1, "{tree:?}");
+    }
+
+    #[derive(Deserialize, PartialEq, Debug)]
+    #[serde(tag = "kind")]
+    enum Job {
+        #[serde(alias = "Other")]
+        Shell {
+            #[serde(alias = "text")]
+            command: String,
+        },
+    }
+
+    // Aliases are single-segment sibling env keys; duplicate input keys for
+    // the same canonical field report a duplicate-field error, and later
+    // non-empty values win for case variants of one key.
+    #[test]
+    fn test_nested_mode_aliases() {
+        let job: Job = from_iter_nested_with_prefix(
+            [
+                ("APP_KIND", "Other"),
+                ("OTHER_COMMAND", "excluded"),
+                ("app_COMMAND", "excluded"),
+                ("APP_TEXT", "old"),
+                ("APP_text", "00123"),
+                ("APP_TEXT", ""),
+            ],
+            "APP",
+        )
+        .unwrap();
+        assert_eq!(
+            job,
+            Job::Shell {
+                command: "00123".into()
+            }
+        );
+
+        let err: Error = from_iter_nested::<_, _, Job>([
+            ("KIND", "Shell"),
+            ("COMMAND", "first"),
+            ("TEXT", "second"),
+        ])
+        .unwrap_err();
+        assert_eq!(err.to_string(), "duplicate field `command`");
+    }
+
+    #[derive(Deserialize, PartialEq, Debug)]
+    #[serde(tag = "job_kind")]
+    enum UnderscoreTag {
+        Shell,
+    }
+
+    #[derive(Deserialize, PartialEq, Debug)]
+    #[serde(tag = "kind")]
+    enum UnderscorePayload {
+        Shell { command_name: String },
+    }
+
+    // Underscores split env keys into tree segments, so the tag and payload
+    // field names at the enum's node must be single-segment.
+    #[test]
+    fn test_nested_mode_key_segments() {
+        let err: Error =
+            from_iter_nested::<_, _, UnderscoreTag>([("JOB_KIND", "Shell")]).unwrap_err();
+        assert!(err.to_string().contains("missing field `job_kind`"));
+
+        let err: Error = from_iter_nested::<_, _, UnderscorePayload>([
+            ("KIND", "Shell"),
+            ("COMMAND_NAME", "echo"),
+        ])
+        .unwrap_err();
+        assert!(err.to_string().contains("missing field `command_name`"));
+    }
+
+    #[derive(Deserialize, PartialEq, Debug)]
+    struct JobBuild {
+        jobs: std::collections::BTreeMap<String, Job>,
+    }
+
+    // Explicit map fields keep the released flattened path keys in both
+    // modes: the same input leaf shows up at every `_`-joined ancestor.
+    #[test]
+    fn test_explicit_map_keeps_flattened_paths() {
+        let map: std::collections::BTreeMap<String, UntaggedTree> =
+            from_iter_nested([("APP_GROUP_NAME", "leaf")]).unwrap();
+        assert_eq!(map.len(), 3);
+        assert!(map.contains_key("app"));
+        assert!(map.contains_key("app_group"));
+        assert!(map.contains_key("app_group_name"));
+    }
+
+    // Internally tagged enums cannot be values of an explicit map: the
+    // flattened synthetic keys reach `deserialize_any` with leaf strings
+    // instead of the tag+fields map.
+    #[test]
+    fn test_explicit_map_of_tagged_enums_unsupported() {
+        let err: Error = from_iter_nested::<_, _, JobBuild>([
+            ("JOBS_BUILD_KIND", "Shell"),
+            ("JOBS_BUILD_COMMAND", "echo"),
+        ])
+        .unwrap_err();
+        assert!(err.to_string().contains("invalid type: string"));
     }
 
     #[derive(Deserialize, PartialEq, Debug, Eq)]
