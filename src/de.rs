@@ -153,32 +153,12 @@ impl<'de> de::Deserializer<'de> for Deserializer {
         V: Visitor<'de>,
     {
         let v = self.0.value();
-        if v.is_empty() {
+        // A structural node has an empty value and child keys, e.g. the env
+        // root when deserializing an internally tagged enum, or a nested
+        // group. Such nodes must be deserialized as a map instead of a
+        // string.
+        if v.is_empty() && !self.0.is_empty() {
             self.deserialize_map(vis)
-        } else if let Ok(v) = v.parse::<i8>() {
-            vis.visit_i8(v)
-        } else if let Ok(v) = v.parse::<i16>() {
-            vis.visit_i16(v)
-        } else if let Ok(v) = v.parse::<i32>() {
-            vis.visit_i32(v)
-        } else if let Ok(v) = v.parse::<i64>() {
-            vis.visit_i64(v)
-        } else if let Ok(v) = v.parse::<i128>() {
-            vis.visit_i128(v)
-        } else if let Ok(v) = v.parse::<u8>() {
-            vis.visit_u8(v)
-        } else if let Ok(v) = v.parse::<u16>() {
-            vis.visit_u16(v)
-        } else if let Ok(v) = v.parse::<u32>() {
-            vis.visit_u32(v)
-        } else if let Ok(v) = v.parse::<u64>() {
-            vis.visit_u64(v)
-        } else if let Ok(v) = v.parse::<u128>() {
-            vis.visit_u128(v)
-        } else if let Ok(v) = v.parse::<f32>() {
-            vis.visit_f32(v)
-        } else if let Ok(v) = v.parse::<f64>() {
-            vis.visit_f64(v)
         } else {
             vis.visit_str(v)
         }
@@ -914,12 +894,44 @@ mod tests {
             )
         });
 
+        // Numeric-looking text must stay a string, otherwise the separator
+        // list would silently change the value or fail to deserialize.
+        temp_env::with_vars(vec![("FOO", Some("00123"))], || {
+            let t: TriggerDeserializeAny = from_env().expect("must success");
+            assert_eq!(
+                t.foo,
+                TriggerDeserializeAnyEnum::CommaSeparated(vec!["00123".to_string()])
+            )
+        });
+
         temp_env::with_vars(vec![("FOO", Some("[\"X\",\"Y\"]"))], || {
             let t: TriggerDeserializeAny = from_env().expect("must success");
             assert_eq!(
                 t.foo,
                 TriggerDeserializeAnyEnum::Json(vec!["X".to_string(), "Y".to_string()])
             )
+        });
+    }
+
+    #[derive(Deserialize, PartialEq, Debug)]
+    #[serde(untagged)]
+    enum UntaggedValue {
+        Text(String),
+        Number(u16),
+    }
+
+    #[derive(Deserialize, PartialEq, Debug)]
+    struct UntaggedStringStruct {
+        value: UntaggedValue,
+    }
+
+    // Numeric-looking strings must stay strings for untagged enums too; a
+    // leading zero would otherwise change the value silently.
+    #[test]
+    fn test_from_env_untagged_string_keeps_leading_zeros() {
+        temp_env::with_vars(vec![("VALUE", Some("00123"))], || {
+            let t: UntaggedStringStruct = from_env().expect("must success");
+            assert_eq!(t.value, UntaggedValue::Text("00123".to_string()))
         });
     }
 
@@ -955,11 +967,75 @@ mod tests {
                 )
             },
         );
+    }
 
-        temp_env::with_vars(vec![("FOO_TYPE", Some("Z")), ("FOO_A", Some("1"))], || {
-            let t: InternallyEnumStruct = from_env().expect("must success");
-            assert_eq!(t.foo, InternallyEnum::Z { a: 1 })
-        });
+    // String payloads keep their exact text, including numeric-looking
+    // values.
+    #[test]
+    fn test_from_env_internally_enum_string_payload_keeps_text() {
+        temp_env::with_vars(
+            vec![("FOO_TYPE", Some("Y")), ("FOO_BAR", Some("00123"))],
+            || {
+                let t: InternallyEnumStruct = from_env().expect("must success");
+                assert_eq!(
+                    t.foo,
+                    InternallyEnum::Y(EnumNewtype {
+                        bar: "00123".to_string()
+                    })
+                )
+            },
+        );
+    }
+
+    // Unit variants ignore unrelated env vars, even numerically-looking ones.
+    #[test]
+    fn test_from_env_internally_enum_unit_ignores_unrelated_vars() {
+        temp_env::with_vars(
+            vec![
+                ("FOO_TYPE", Some("X")),
+                (
+                    "FOO_UNRELATED",
+                    Some("340282366920938463463374607431768211455"),
+                ),
+            ],
+            || {
+                let t: InternallyEnumStruct = from_env().expect("must success");
+                assert_eq!(t.foo, InternallyEnum::X)
+            },
+        );
+    }
+
+    #[derive(Deserialize, PartialEq, Debug)]
+    #[serde(tag = "kind")]
+    enum TypedInternallyEnum {
+        Boolean { value: bool },
+        Float { value: f64 },
+        Integer { value: i32 },
+        List { value: Vec<u32> },
+    }
+
+    // Serde buffers the whole value of an internally tagged enum into an
+    // untyped `Content` before the variant is known (serde-rs/serde#2187),
+    // so typed payload fields can only ever see the env value as a string.
+    // This is the same limitation untagged enums already have today; users
+    // who need typed payloads must implement `Deserialize` for the enum
+    // manually to hit `visit_map` with the concrete field types.
+    #[test]
+    fn test_from_env_internally_enum_typed_payload_limitation() {
+        let cases = [
+            (("KIND", "Boolean"), ("VALUE", "true")),
+            (("KIND", "Float"), ("VALUE", "1e100")),
+            (("KIND", "Integer"), ("VALUE", "1")),
+            (("KIND", "List"), ("VALUE", "1, 2")),
+        ];
+
+        for (kind, value) in cases {
+            let err: Error = from_iter::<_, _, TypedInternallyEnum>([kind, value]).unwrap_err();
+            assert!(
+                err.to_string().contains("invalid type: string"),
+                "unexpected error: {err}"
+            );
+        }
     }
 
     #[derive(Deserialize, PartialEq, Debug, Eq)]
